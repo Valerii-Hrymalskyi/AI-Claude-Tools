@@ -448,7 +448,7 @@ async def task_reply(
 ) -> dict:
     """Continue an earlier session on the same agent (it keeps its full context). Starts a new background job."""
     ad, status, meta, ev = _job(job_id)
-    if status in ("running", "cancelling"):
+    if status in ("running", "cancelling", "stopping"):
         raise ToolError(f"job {job_id} is still {status}; wait for it first")
     session = ad.session_of(meta, ev)
     if not session:

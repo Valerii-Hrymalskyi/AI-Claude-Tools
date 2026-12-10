@@ -193,7 +193,12 @@ def finalize_unobserved(job_id: str) -> dict | None:
 
 
 def cancel(job_id: str) -> tuple[bool, str]:
-    meta = update_meta(job_id, cancel_requested=True, cancelled_at=now_iso())
+    return stop(job_id, cancel_requested=True, cancelled_at=now_iso())
+
+
+def stop(job_id: str, **reason: Any) -> tuple[bool, str]:
+    """Kill a job's process tree after recording why in its job.json (cancel, a usage limit...)."""
+    meta = update_meta(job_id, **reason)
     pid = meta.get("pid")
     if not pid:
         return False, "job has no pid"

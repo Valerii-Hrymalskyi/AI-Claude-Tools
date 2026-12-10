@@ -22,7 +22,8 @@ Optional per-agent settings live in agents.json (TASK_DELEGATOR_AGENTS_FILE, def
     }}
 
 Keys: name (display name), description, model, effort, options (kind-specific, see each adapter),
-max_jobs, home, disabled; kind-specific extras (claude: deny, workflow_agents).
+max_jobs, home, disabled, thresholds (the agent's own warn/pause percents, see thresholds_for);
+kind-specific extras (claude: deny, workflow_agents).
 """
 
 from __future__ import annotations
@@ -40,8 +41,32 @@ _ACCOUNT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 # Setting -> expected JSON type. A value of the wrong type is reported and ignored.
 _SETTING_TYPES: dict[str, type] = {
     "name": str, "description": str, "model": str, "effort": str, "options": dict, "max_jobs": int,
-    "home": str, "disabled": bool, "deny": list, "workflow_agents": int,
+    "home": str, "disabled": bool, "deny": list, "workflow_agents": int, "thresholds": dict,
 }
+_THRESHOLD_KINDS = ("primary", "secondary")   # the short (5h) window and the long one (7d, month)
+_THRESHOLD_LEVELS = ("warn", "pause")
+
+
+def _valid_thresholds(value: dict) -> bool:
+    """{"primary"|"secondary": {"warn"|"pause": percent 0-100}}"""
+    for kind, levels in value.items():
+        if kind not in _THRESHOLD_KINDS or not isinstance(levels, dict) or not levels:
+            return False
+        for level, pct in levels.items():
+            if level not in _THRESHOLD_LEVELS or isinstance(pct, bool) \
+                    or not isinstance(pct, (int, float)) or not 0 < pct <= 100:
+                return False
+    return True
+
+
+def thresholds_for(agent: "Agent") -> dict[str, dict[str, float]]:
+    """The global thresholds (limits.thresholds(), from the environment) with the agent's own
+    "thresholds" from agents.json on top. An agent whose own usage guard stops earlier than the
+    server's defaults should not be started by the server only to pause on its first tool call."""
+    merged = limits.thresholds()
+    for kind, levels in (agent.setting("thresholds") or {}).items():
+        merged.setdefault(kind, {}).update({k: float(v) for k, v in levels.items()})
+    return merged
 
 
 @dataclass(frozen=True)
@@ -134,9 +159,13 @@ def load_config() -> tuple[dict[str, dict], list[str]]:
                 ok = all(isinstance(x, str) for x in v)
             if ok and k in ("max_jobs", "workflow_agents"):
                 ok = v >= 1
+            if ok and k == "thresholds":
+                ok = _valid_thresholds(v)
             if not ok:
-                problems.append(f"{path}: agents.{aid}.{k} must be "
-                                f"{'a list of strings' if k == 'deny' else 'a positive integer' if t is int else t.__name__}; ignored")
+                expected = ("a list of strings" if k == "deny" else "a positive integer" if t is int
+                            else '{"primary"|"secondary": {"warn"|"pause": percent 0-100}}'
+                            if k == "thresholds" else t.__name__)
+                problems.append(f"{path}: agents.{aid}.{k} must be {expected}; ignored")
                 continue
             clean[k] = v
         out[aid] = clean
@@ -211,6 +240,6 @@ def read_limits(agent: Agent, exe: str | None = None, timeout: float | None = No
         if not exe:
             raise limits.LimitsUnavailable(f"{agent.kind} CLI not found ({how})")
     usage, source = ad.read_usage(agent, exe, timeout)
-    verdict = limits.evaluate(usage)
+    verdict = limits.evaluate(usage, thresholds_for(agent))
     verdict["source"] = source
     return verdict, (limits.snapshot(usage) if getattr(ad, "TRACKS_COST", False) else None)

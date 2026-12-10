@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import agents, jobs, limits, procs
+from . import agents, jobs, kimi_usage, limits, procs
 
 # <clone>/Projects/MCP/TaskDelegator/task_delegator/claude.py -> parents[4] is the clone root.
 _CLONE_ROOT = Path(__file__).resolve().parents[4]
@@ -43,6 +43,12 @@ EDIT_TOOLS = set(EDIT_EXTRA)
 DEFAULT_DENY = ["Bash(git push:*)"]
 DEFAULT_WORKFLOW_AGENTS = 3
 
+# Subagents, denied in every job unless options.subagents (or Ultracode, which is built on them).
+# dontAsk does not stop them: they need no permission. Parallel subagents spend one account window
+# several times as fast; on 2026-12-10 seven of them took a Kimi window from 0 to 100 % in six
+# minutes. "Task" is the older name of the Agent tool.
+SUBAGENT_TOOLS = ["Agent", "Task", "SendMessage"]
+
 # Inherited env vars that must not reach the agent: they belong to the lead session or its account.
 _SCRUB_PREFIXES = ("CLAUDE", "ANTHROPIC", "MCP_")
 _KEEP = {"CLAUDE_CODE_GIT_BASH_PATH"}
@@ -51,7 +57,8 @@ _KEEP = {"CLAUDE_CODE_GIT_BASH_PATH"}
 # --settings so the account's own settings.json stays untouched.
 WORKFLOW_SETTINGS = Path(__file__).resolve().parent / "worker_settings.json"
 
-TERMINAL = {"completed", "failed", "cancelled", "lost"}
+# paused: the account's usage limit stopped the job (HTTP 429); task_reply continues the session.
+TERMINAL = {"completed", "failed", "cancelled", "lost", "paused"}
 
 
 def find_claude() -> tuple[str | None, str]:
@@ -77,6 +84,8 @@ def child_env(home: str, ultracode: bool = False, workflow_agents: int = DEFAULT
     env = {k: v for k, v in os.environ.items()
            if k.upper() in _KEEP or not k.upper().startswith(_SCRUB_PREFIXES)}
     env["CLAUDE_CONFIG_DIR"] = str(home)
+    # Tells the account's own hooks (e.g. a usage guard) that no human is present.
+    env["TASK_DELEGATOR_JOB"] = "1"
     if ultracode:
         # Caps concurrent workflow agents only (not their total): keeps a Pro plan's window alive.
         env["CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS"] = str(workflow_agents)
@@ -99,12 +108,15 @@ def auth_status(exe: str, home: str) -> dict:
 
 def build_argv(exe: str, mode: str, model: str | None, effort: str | None,
                add_dirs: list[str] | None, max_turns: int | None, resume_session: str | None,
-               ultracode: bool = False, shell: bool = True, deny: list[str] | None = None) -> list[str]:
+               ultracode: bool = False, shell: bool = True, deny: list[str] | None = None,
+               subagents: bool = False) -> list[str]:
     """ultracode (write mode only): `--effort ultracode` turns it on for the run and implies xhigh.
     The "ultracode" keyword inside a -p prompt does nothing: it only triggers on human-typed prompts.
     shell (write mode only): False leaves the agent file edits only, no Bash/PowerShell.
-    deny: permission rules denied in write mode with a shell (default DEFAULT_DENY)."""
+    deny: permission rules denied in write mode with a shell (default DEFAULT_DENY).
+    subagents: allow the Agent/SendMessage tools; Ultracode allows them anyway."""
     ultracode = ultracode and mode == "write"
+    no_subagents = [] if subagents or ultracode else SUBAGENT_TOOLS
     argv = [exe, "-p", "--output-format", "stream-json", "--verbose"]
     if mode == "write":
         # acceptEdits: edits are auto-approved only inside the working dirs (cwd + --add-dir);
@@ -112,12 +124,14 @@ def build_argv(exe: str, mode: str, model: str | None, effort: str | None,
         tools = [*READ_TOOLS, *(WRITE_EXTRA if shell else EDIT_EXTRA)]
         argv += ["--permission-mode", "acceptEdits", "--allowedTools", *tools]
         rules = (DEFAULT_DENY if deny is None else deny) if shell else SHELL_TOOLS  # deny wins over allow
+        rules = [*rules, *no_subagents]
         if rules:
             argv += ["--disallowedTools", *rules]
     else:
-        # dontAsk: whatever is not explicitly allowed is denied instead of prompting.
+        # dontAsk: whatever is not explicitly allowed is denied instead of prompting -- except
+        # tools that need no permission at all, such as Agent; hence the explicit deny.
         argv += ["--permission-mode", "dontAsk", "--allowedTools", *READ_TOOLS,
-                 "--disallowedTools", *READ_ONLY_DENY]
+                 "--disallowedTools", *READ_ONLY_DENY, *no_subagents]
     if model:
         argv += ["--model", model]
     if ultracode:
@@ -149,7 +163,7 @@ def parse_events(path: Path) -> dict:
         "session_id": None, "model": None, "result": None, "is_error": None, "subtype": None,
         "turns": None, "cost_usd": None, "usage": None, "permission_denials": [],
         "tool_uses": [], "files_edited": [], "texts": [], "events": 0, "rate_limits": None,
-        "workflow_available": None,
+        "workflow_available": None, "rate_limited": None,
     }
     try:
         raw = path.read_text(encoding="utf-8-sig", errors="replace")
@@ -172,6 +186,12 @@ def parse_events(path: Path) -> dict:
             tools = ev.get("tools")
             if isinstance(tools, list):
                 out["workflow_available"] = "Workflow" in tools
+        elif t == "system" and ev.get("subtype") == "api_retry" and ev.get("error_status") == 429:
+            # Claude Code retries a 429 up to max_retries times with growing delays (14 minutes
+            # in the 2026-12-10 incident); see job_status for when the server stops that.
+            seen = out["rate_limited"] or {"retries": 0}
+            out["rate_limited"] = {"retries": seen["retries"] + 1, "max_retries": ev.get("max_retries"),
+                                   "error": ev.get("error")}
         elif t == "assistant":
             for block in (ev.get("message") or {}).get("content") or []:
                 if not isinstance(block, dict):
@@ -206,9 +226,10 @@ def parse_events(path: Path) -> dict:
 
 # --------------------------------------------------------------------------- limits
 #
-# Two sources, converted to schema 1 (agents.read_limits): UsageGuard, which asks the server for the
-# account when its folder holds a usage-limits-token (measured; one tiny request, cached 20-90 s), and,
-# without it, the newest rate_limit_event of the account's own jobs (free, as fresh as its last job).
+# Sources, converted to schema 1 (agents.read_limits): Kimi's usage API for accounts whose own
+# settings.json points at Kimi; UsageGuard for Anthropic accounts (measured when the account folder
+# holds a usage-limits-token, otherwise an estimate); and the newest rate_limit_event of the
+# account's own jobs as the fallback. Other providers skip UsageGuard, which measures Anthropic.
 
 
 def usage_guard_script() -> Path:
@@ -282,15 +303,48 @@ def merge_usage(a: dict, b: dict) -> dict:
     return {"schema": 1, "measured_at": measured, "buckets": [bucket]}
 
 
+def _home_env(home: str | None) -> dict[str, Any]:
+    """An account folder's own settings env; unreadable settings keep the old fallback behaviour."""
+    if not home:
+        return {}
+    try:
+        settings = json.loads((Path(home) / "settings.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    env = settings.get("env") if isinstance(settings, dict) else None
+    return env if isinstance(env, dict) else {}
+
+
+def _account_env(agent: agents.Agent) -> dict[str, Any]:
+    return _home_env(agent.home)
+
+
+def account_provider(home: str | None) -> str:
+    """anthropic, kimi or other: where the account's own settings point Claude Code."""
+    url = _home_env(home).get("ANTHROPIC_BASE_URL")
+    return kimi_usage.provider_for_base_url(url if isinstance(url, str) else None)
+
+
 def read_usage(agent: agents.Agent, timeout: float | None = None) -> tuple[dict, str]:
     """The account's limits in schema 1 and where they came from. Raises limits.LimitsUnavailable.
 
-    UsageGuard (measured, or its estimate) and the newest rate_limit_event of the account's own
-    jobs are both read; when both exist, the worse figure of each window wins (merge_usage).
+    Kimi accounts use Kimi's usage API. Anthropic accounts use UsageGuard (measured or estimated)
+    and their newest rate_limit_event; when both exist, the worse figure of each window wins.
+    Other providers use only the newest rate_limit_event.
     """
+    account_env = _account_env(agent)
+    configured_url = account_env.get("ANTHROPIC_BASE_URL")
+    base_url = configured_url if isinstance(configured_url, str) else None
+    provider = kimi_usage.provider_for_base_url(base_url)
+    if provider == "kimi":
+        key = next((value for value in (account_env.get("ANTHROPIC_API_KEY"),
+                                        account_env.get("ANTHROPIC_AUTH_TOKEN"))
+                    if isinstance(value, str) and value), None)
+        return kimi_usage.read(key, timeout or kimi_usage.TIMEOUT_SEC), "Kimi usage API"
+
     problem = guard_usage = guard_source = None
     guard = usage_guard_script()
-    if guard.is_file():
+    if provider == "anthropic" and guard.is_file():
         env = {**os.environ, "CLAUDE_CONFIG_DIR": str(agent.home)}
         try:
             r = procs.run_capture([sys.executable, str(guard), "-mode", "json"], timeout or GUARD_TIMEOUT_SEC,
@@ -401,16 +455,27 @@ def usage_from_rate_limits(rl: dict, measured_at: str | None, now: float | None 
 def job_status(job_id: str) -> tuple[str, dict, dict]:
     meta = jobs.load_meta(job_id)
     d = jobs.job_dir(job_id)
+    ev = parse_events(d / "stdout.log")
     running = jobs.is_running(job_id, meta)
+    if (running and ev["rate_limited"] and not meta.get("cancel_requested")
+            and not meta.get("stopped_on_429") and account_provider(meta.get("home")) != "anthropic"):
+        # Another provider's 429 (Kimi: "You've reached your 5-hour usage limit") will not clear
+        # within Claude Code's retries; they only keep the lead waiting. Stop now: the session is
+        # saved, and task_reply continues it once the window allows. Anthropic accounts keep Claude
+        # Code's own handling, where a 429 retry is usually a short rate limit that does clear.
+        jobs.stop(job_id, stopped_on_429=jobs.now_iso())
+        meta = jobs.load_meta(job_id)
+        running = jobs.is_running(job_id, meta)
     exit_info = None
     if not running:
         exit_info = jobs.read_json(d / "exit.json")
         if exit_info is None and meta.get("pid"):
             exit_info = jobs.finalize_unobserved(job_id)
-    ev = parse_events(d / "stdout.log")
     done_ok = ev["subtype"] == "success" and ev["is_error"] is False
     if meta.get("cancel_requested"):
         status = "cancelling" if running else "cancelled"
+    elif meta.get("stopped_on_429"):
+        status = "stopping" if running else "paused"
     elif running:
         status = "running"
     elif exit_info is None:
@@ -419,7 +484,30 @@ def job_status(job_id: str) -> tuple[str, dict, dict]:
         status = "completed" if done_ok else ("failed" if ev["subtype"] else "lost")
     else:
         status = "completed" if exit_info.get("exit_code") == 0 and done_ok else "failed"
+    if status in ("failed", "lost") and ev["rate_limited"]:
+        status = "paused"  # ran out of retries on a 429 while nobody was polling
     return status, meta, ev
+
+
+PAUSED_PREFIX = "PAUSED:"
+
+
+def paused_info(status: str, meta: dict, ev: dict, final: str) -> dict | None:
+    """Why a finished job stopped short, and how to continue it; None if it did not."""
+    if status == "paused":
+        return {
+            "by": "usage limit (HTTP 429)",
+            "retries_seen": (ev["rate_limited"] or {}).get("retries"),
+            "stopped_by_server": bool(meta.get("stopped_on_429")),
+            "resume": "the session is saved: once the agent's window allows (list_agents()), "
+                      "task_reply on this job continues it with its full context",
+        }
+    lines = [line.strip() for line in (final or "").splitlines() if line.strip()]
+    if lines and lines[-1].startswith(PAUSED_PREFIX):
+        # The agent's own usage guard stopped it in time and left a checkpoint (long-run skill).
+        return {"by": "agent", "line": lines[-1],
+                "resume": "wait for the window named in the line, then task_reply on this job"}
+    return None
 
 
 def _elapsed(meta: dict, d: Path) -> int | None:
@@ -474,6 +562,9 @@ def job_view(job_id: str, detail: str = "full") -> dict:
         view["final_message_truncated"] = True
         final = final[:FINAL_MESSAGE_LIMIT]
     view["final_message"] = final
+    paused = paused_info(status, meta, ev, final)
+    if paused:
+        view["paused"] = paused
     view["result"] = {"subtype": ev["subtype"], "is_error": ev["is_error"], "turns": ev["turns"],
                       "cost_usd_list_price": ev["cost_usd"], "usage": ev["usage"]}
     if status in ("failed", "lost"):
@@ -495,6 +586,8 @@ class _Adapter:
         "shell": (True, "write mode: allow shell commands (Bash, with network, as the Windows user); "
                         "false = file edits only"),
         "ultracode": (False, "write mode: multi-agent workflows (--effort ultracode, implies xhigh); costly"),
+        "subagents": (False, "allow subagents (Agent/SendMessage tools); off by default because parallel "
+                             "subagents burn the account's window several times as fast; ultracode implies it"),
         "max_turns": (None, "optional cap on agent turns (1-500)"),
     }
 
@@ -521,7 +614,7 @@ class _Adapter:
         mt = options.get("max_turns")
         if mt is not None and (not isinstance(mt, int) or isinstance(mt, bool) or not 1 <= mt <= 500):
             return f"max_turns must be an integer 1-500, got {mt!r}"
-        for k in ("shell", "ultracode"):
+        for k in ("shell", "ultracode", "subagents"):
             if not isinstance(options.get(k), bool):
                 return f"{k} must be true or false, got {options.get(k)!r}"
         return None
@@ -536,7 +629,7 @@ class _Adapter:
         ultracode = bool(o.get("ultracode")) and meta["mode"] == "write"
         argv = build_argv(exe, meta["mode"], meta.get("model"), meta.get("effort"), meta.get("add_dirs"),
                           o.get("max_turns"), meta.get("resume_session"), ultracode, bool(o.get("shell", True)),
-                          agent.setting("deny", DEFAULT_DENY))
+                          agent.setting("deny", DEFAULT_DENY), bool(o.get("subagents")))
         env = child_env(agent.home, ultracode, int(agent.setting("workflow_agents", DEFAULT_WORKFLOW_AGENTS)))
         return argv, env, None
 

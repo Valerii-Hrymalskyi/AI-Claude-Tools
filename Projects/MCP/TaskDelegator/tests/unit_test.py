@@ -70,7 +70,7 @@ os.environ.update({
 })
 sys.path.insert(0, str(ROOT))
 
-from task_delegator import agents, claude, codex, jobs, procs  # noqa: E402
+from task_delegator import agents, claude, codex, jobs, kimi_usage, procs  # noqa: E402
 
 failures: list[str] = []
 checks = 0
@@ -341,7 +341,7 @@ check("limits_cost" not in codex.job_view(job3, "full"), "jobs started without a
 # =====================================================================================
 import asyncio  # noqa: E402
 import time as _time  # noqa: E402
-from datetime import datetime as _dt, timedelta as _td  # noqa: E402
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz  # noqa: E402
 from unittest import mock  # noqa: E402
 
 # --- limit_reached on a bucket without windows ----------------------------------------
@@ -619,17 +619,21 @@ st = json.loads(pathlib.Path(os.environ["FAKE_CLAUDE_STATE"]).read_text(encoding
 prompt = sys.stdin.read()
 rec = {"argv": sys.argv[1:], "prompt": prompt, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
        "wf_agents": os.environ.get("CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS"),
+       "job_flag": os.environ.get("TASK_DELEGATOR_JOB"),
        "leaked": sorted(k for k in os.environ if k.upper() in ("CLAUDECODE", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"))}
 pathlib.Path(os.environ["FAKE_CLAUDE_STATE"] + ".calls").open("a", encoding="utf-8").write(json.dumps(rec) + "\n")
 def emit(o): print(json.dumps(o, ensure_ascii=False), flush=True)
 emit({"type": "system", "subtype": "init", "session_id": "s-123", "model": "claude-x"})
+if st.get("retry429"):
+    emit({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 500,
+          "error_status": 429, "error": "rate_limit", "session_id": "s-123"})
 if st.get("sleep"): time.sleep(st["sleep"])
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "работаю"},
      {"type": "tool_use", "name": "Edit", "input": {"file_path": "C:/p/a.py"}},
      {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}}]}})
 ok = not st.get("fail")
 emit({"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok,
-      "result": "ГОТОВО: " + prompt.strip()[:40], "session_id": "s-123", "num_turns": 3,
+      "result": st.get("final") or "ГОТОВО: " + prompt.strip()[:40], "session_id": "s-123", "num_turns": 3,
       "total_cost_usd": 0.01, "usage": {"input_tokens": 5, "output_tokens": 7},
       "permission_denials": [{"tool_name": "Write", "tool_input": {"file_path": "D:/x"}}]})
 sys.exit(0 if ok else 1)
@@ -664,6 +668,7 @@ check("dontAsk" in call["argv"] and "Bash" in call["argv"][call["argv"].index("-
 check(call["argv"][call["argv"].index("--model") + 1] == "sonnet" and "--effort" in call["argv"], "model/effort passed", call["argv"])
 check(call["prompt"].strip() == "Сделай X", "prompt goes in via stdin (UTF-8)", call["prompt"])
 check(call["config_dir"] == CLAUDE.home and not call["leaked"], "agent gets its own config dir and no lead-session env", call)
+check(call["job_flag"] == "1", "agent gets TASK_DELEGATOR_JOB=1 for its hooks", call)
 
 rp = asyncio.run(server.task_reply(job_id=st["job_id"], message="Дальше"))
 res2 = asyncio.run(server.task_wait(job_id=rp["job_id"], timeout_sec=30))
@@ -693,6 +698,24 @@ a = wcalls()[-1]["argv"]
 check("--settings" not in a and "--effort" not in a and "--model" not in a,
       "agent defaults: no model or effort override when ultracode is off", a)
 check(wcalls()[-1]["wf_agents"] is None, "no workflow agent cap without ultracode")
+
+# Subagents: denied by default in both modes, allowed by options.subagents or by Ultracode.
+check(opt_values(a, "--disallowedTools") == claude.DEFAULT_DENY + claude.SUBAGENT_TOOLS,
+      "write without ultracode: subagents denied next to git push", a)
+check(all(t in opt_values(first, "--disallowedTools") for t in claude.SUBAGENT_TOOLS),
+      "read-only: Agent/Task/SendMessage denied (dontAsk does not stop them)", first)
+check(not set(claude.SUBAGENT_TOOLS) & set(opt_values(wcalls()[2]["argv"], "--disallowedTools")),
+      "write with ultracode: subagents allowed (workflows are built on them)", wcalls()[2]["argv"])
+saj = asyncio.run(server.task_start(agent="claude:test", task="с субагентами", cwd=str(STATE), options={"subagents": True}))
+asyncio.run(server.task_wait(job_id=saj["job_id"], timeout_sec=30))
+a = wcalls()[-1]["argv"]
+check(not set(claude.SUBAGENT_TOOLS) & set(opt_values(a, "--disallowedTools")) and saj["options"]["subagents"] is True,
+      "options.subagents=true allows them in a read-only job", a)
+try:
+    asyncio.run(server.task_start(agent="claude:test", task="x", cwd=str(STATE), options={"subagents": "yes"}))
+    check(False, "a non-bool subagents option is rejected")
+except Exception as e:
+    check("subagents must be true or false" in str(e), "a non-bool subagents option is rejected", e)
 
 WSTATE.write_text(json.dumps({"fail": True}), encoding="utf-8")
 fj = asyncio.run(server.task_start(agent="claude:test", task="упади", cwd=str(STATE)))
@@ -725,6 +748,90 @@ except Exception as e:
     check("unknown job id" in str(e), "task_status rejects an unknown job id", e)
 lst = asyncio.run(server.task_status(agent="claude:test"))
 check(len(lst["jobs"]) >= 4 and all(j["job_id"].startswith("claude-") and j["agent"] == "claude:test" for j in lst["jobs"]), "task_status agent filter lists only that agent's jobs", lst)
+
+# --- usage-limit pauses: a 429 on another provider stops the job; PAUSED lines are surfaced ----
+other_home = ACCOUNTS / ".claude-accounts" / "other"
+other_home.mkdir(parents=True, exist_ok=True)
+(other_home / "settings.json").write_text(json.dumps({"env": {
+    "ANTHROPIC_BASE_URL": "https://api.example.com/coding/", "ANTHROPIC_API_KEY": "deliberately-fake"}}), encoding="utf-8")
+check(claude.account_provider(str(other_home)) == "other" and claude.account_provider(CLAUDE.home) == "anthropic",
+      "account provider is read from the account's own settings.json")
+
+
+def wait_maybe_without_taskkill(job_id: str) -> dict:
+    """task_wait; in sandboxes that deny taskkill, the server's kill is done on the owned process."""
+    if not os.environ.get("TASK_DELEGATOR_TEST_NO_TASKKILL"):
+        return asyncio.run(server.task_wait(job_id=job_id, timeout_sec=30))
+    owned = jobs._procs[job_id]
+
+    def kill_owned(pid):
+        owned.kill()
+        owned.wait(timeout=10)
+        return True, "terminated fake agent"
+
+    with mock.patch.object(procs, "kill_tree", side_effect=kill_owned):
+        return asyncio.run(server.task_wait(job_id=job_id, timeout_sec=30))
+
+
+WSTATE.write_text(json.dumps({"retry429": True, "sleep": 30}), encoding="utf-8")
+started = _time.monotonic()
+pj = asyncio.run(server.task_start(agent="claude:other", task="долго", cwd=str(STATE)))
+pv = wait_maybe_without_taskkill(pj["job_id"])
+check(pv["status"] == "paused" and _time.monotonic() - started < 20,
+      "another provider's 429: the server stops the job at once and reports it paused", pv)
+check((pv.get("paused") or {}).get("by", "").startswith("usage limit") and pv["paused"]["stopped_by_server"] is True
+      and pv["session_id"] == "s-123", "a paused job says why, keeps its session id and how to resume", pv)
+check(jobs.load_meta(pj["job_id"]).get("stopped_on_429") and not jobs.load_meta(pj["job_id"]).get("cancel_requested"),
+      "the stop is recorded apart from a cancel", jobs.load_meta(pj["job_id"]))
+rpj = asyncio.run(server.task_reply(job_id=pj["job_id"], message="продолжай"))
+check(rpj["status"] == "running", "a paused job can be continued with task_reply", rpj)
+WSTATE.write_text(json.dumps({}), encoding="utf-8")
+asyncio.run(server.task_wait(job_id=rpj["job_id"], timeout_sec=30))
+
+WSTATE.write_text(json.dumps({"retry429": True}), encoding="utf-8")
+aj = asyncio.run(server.task_start(agent="claude:test", task="кратко", cwd=str(STATE)))
+av = asyncio.run(server.task_wait(job_id=aj["job_id"], timeout_sec=30))
+check(av["status"] == "completed" and "paused" not in av,
+      "an Anthropic account's 429 retry is left to Claude Code (it usually clears)", av)
+WSTATE.write_text(json.dumps({"retry429": True, "fail": True}), encoding="utf-8")
+fj429 = asyncio.run(server.task_start(agent="claude:test", task="упади на 429", cwd=str(STATE)))
+fv429 = asyncio.run(server.task_wait(job_id=fj429["job_id"], timeout_sec=30))
+check(fv429["status"] == "paused" and fv429["paused"]["stopped_by_server"] is False,
+      "a job that ran out of 429 retries on its own is paused, not failed", fv429)
+
+paused_line = "PAUSED: 5h 91%, resets at 2026-12-10 17:44:13; checkpoint: in this answer; next: шаг 3"
+WSTATE.write_text(json.dumps({"final": "Чекпоинт: сделано 1-2.\n\n" + paused_line + "\n"}), encoding="utf-8")
+gj = asyncio.run(server.task_start(agent="claude:test", task="до паузы", cwd=str(STATE)))
+gv = asyncio.run(server.task_wait(job_id=gj["job_id"], timeout_sec=30))
+check(gv["status"] == "completed" and gv.get("paused", {}).get("by") == "agent" and gv["paused"]["line"] == paused_line,
+      "an answer ending in a PAUSED line is surfaced as paused by the agent", gv)
+WSTATE.write_text(json.dumps({}), encoding="utf-8")
+
+# --- per-agent thresholds (agents.json "thresholds") -------------------------------------------
+kimi_like = kimi_usage.usage_from_response({"usages": {"limit_5h": {
+    "used_ratio": 0.72, "reset_time": _dt.fromtimestamp(_time.time() + 3600, _tz.utc).isoformat()}}})
+plain = agents.Agent("claude:plain", "claude", "plain", str(other_home))
+strict = agents.Agent("claude:strict", "claude", "strict", str(other_home),
+                      settings={"thresholds": {"primary": {"warn": 60, "pause": 70}}})
+with mock.patch.object(claude, "read_usage", return_value=(kimi_like, "test")):
+    plain_state = agents.read_limits(plain, str(FAKE_CLAUDE))[0]["state"]
+    strict_state = agents.read_limits(strict, str(FAKE_CLAUDE))[0]["state"]
+check(plain_state == "ok" and strict_state == "pause",
+      "agent thresholds override the global ones (72 % pauses an agent with pause 70)", (plain_state, strict_state))
+merged = agents.thresholds_for(strict)
+check(merged["primary"] == {"warn": 60.0, "pause": 70.0} and merged["secondary"] == limits.thresholds()["secondary"],
+      "only the given thresholds change; the rest stay global", merged)
+saved_agents_file = AGENTS_FILE.read_text(encoding="utf-8")
+AGENTS_FILE.write_text(json.dumps({"agents": {
+    "claude:a": {"thresholds": {"primary": {"pause": 170}}},
+    "claude:b": {"thresholds": {"weekly": {"pause": 90}}},
+    "claude:c": {"thresholds": {"secondary": {"warn": 90, "pause": 97}}}}}), encoding="utf-8")
+cfg, cfg_problems = agents.load_config()
+AGENTS_FILE.write_text(saved_agents_file, encoding="utf-8")
+check("thresholds" not in cfg["claude:a"] and "thresholds" not in cfg["claude:b"]
+      and cfg["claude:c"]["thresholds"]["secondary"]["pause"] == 97
+      and sum("thresholds must be" in p for p in cfg_problems) == 2,
+      "invalid thresholds are reported and ignored, valid ones kept", (cfg, cfg_problems))
 
 # --- overlapping write jobs are flagged; agents can write without a shell --------------------
 sleeper = spawn_sleeper()
@@ -871,7 +978,7 @@ check(cv["status"] == "completed" and a[a.index("--model") + 1] == "sonnet"
       and a[a.index("--effort") + 1] == "low" and a[a.index("--max-turns") + 1] == "7"
       and "Bash" in opt_values(a, "--allowedTools"), "agent_claude_defaults_argv", a)
 check(call["config_dir"] == str(explicit_home), "agent_explicit_home_env", call)
-check(opt_values(a, "--disallowedTools") == config["agents"]["claude:configured"]["deny"],
+check(opt_values(a, "--disallowedTools") == config["agents"]["claude:configured"]["deny"] + claude.SUBAGENT_TOOLS,
       "agent_claude_deny_argv", a)
 uj = asyncio.run(server.task_start(agent="claude:configured", task="workflow", cwd=str(STATE), mode="write",
                                    options={"ultracode": True}))
@@ -907,6 +1014,142 @@ check({cw["job_id"], cp["job_id"], cp2["job_id"], full_job} <= {j["job_id"] for 
 all_jobs = asyncio.run(server.task_status(limit=50))["jobs"]
 check({"codex", "codex:work", "claude:test", "claude:configured"} <= {j["agent"] for j in all_jobs},
       "task_status_all_kinds", all_jobs)
+
+# --- Kimi usage API and provider-specific Claude limits ------------------------------
+class _UsageResponse:
+    def __init__(self, payload, status=200):
+        self.status = status
+        self._body = (payload if isinstance(payload, str) else json.dumps(payload)).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._body
+
+
+KIMI_TEST_KEY = "deliberately-fake-unit-test-key"
+
+
+def provider_agent(name: str, base_url: str, key: str | None = KIMI_TEST_KEY) -> agents.Agent:
+    home = STATE / f"provider-{name}"
+    home.mkdir()
+    env = {"ANTHROPIC_BASE_URL": base_url}
+    if key is not None:
+        env["ANTHROPIC_API_KEY"] = key
+    (home / "settings.json").write_text(json.dumps({"env": env}), encoding="utf-8")
+    return agents.Agent(f"claude:{name}", "claude", name, str(home))
+
+
+kimi_agent = provider_agent("kimi-test", "https://api.kimi.ai/coding/")
+other_agent = provider_agent("other-test", "https://api.example.com/coding/")
+anthropic_agent = provider_agent("anthropic-test", "https://api.anthropic.com")
+kimi_now = _time.time()
+kimi_sample = {"usages": {
+    "limit_5h": {"used_ratio": 0.5048,
+                 "reset_time": _dt.fromtimestamp(kimi_now + 3600, _tz.utc).isoformat().replace("+00:00", "Z")},
+    "limit_month_total": {"used_ratio": 0.0622,
+                          "reset_time": _dt.fromtimestamp(kimi_now + 30 * 86400, _tz.utc).isoformat().replace("+00:00", "Z")},
+    "limit_month_code": {"used_ratio": 0.01,
+                         "reset_time": _dt.fromtimestamp(kimi_now + 30 * 86400, _tz.utc).isoformat().replace("+00:00", "Z")},
+}}
+with mock.patch.object(kimi_usage.urllib.request, "urlopen", return_value=_UsageResponse(kimi_sample)) as http, \
+        mock.patch.object(claude, "last_rate_limits", side_effect=AssertionError("must not read jobs")):
+    k_usage, k_source = claude.read_usage(kimi_agent)
+k_windows = k_usage["buckets"][0]["windows"]
+check(k_usage["schema"] == 1 and k_source == "Kimi usage API", "Kimi account uses the Kimi usage API")
+check([w["kind"] for w in k_windows] == ["primary", "secondary"]
+      and [w["label"] for w in k_windows] == ["5h", "month"]
+      and [w["used_percent"] for w in k_windows] == [50.5, 6.2],
+      "Kimi ratios become 5h primary and monthly secondary percentages", k_windows)
+check(all(w["resets_at_unix"] and w["resets_at"] and w["resets_in_sec"] > 0 for w in k_windows),
+      "Kimi ISO reset times become unix, local ISO and countdown values", k_windows)
+k_request = http.call_args.args[0]
+check(k_request.full_url == "https://api.kimi.com/coding/v1/usages" and k_request.get_method() == "GET"
+      and http.call_args.kwargs["timeout"] == 8 and k_request.get_header("Authorization") == f"Bearer {KIMI_TEST_KEY}",
+      "Kimi request is a timed GET to the official endpoint with the account key")
+
+token_agent = provider_agent("token-test", "https://api.kimi.ai/coding/", key=None)
+token_settings_path = Path(token_agent.home) / "settings.json"
+token_settings = json.loads(token_settings_path.read_text(encoding="utf-8"))
+token_settings["env"]["ANTHROPIC_AUTH_TOKEN"] = KIMI_TEST_KEY
+token_settings_path.write_text(json.dumps(token_settings), encoding="utf-8")
+with mock.patch.object(kimi_usage.urllib.request, "urlopen", return_value=_UsageResponse(kimi_sample)) as http:
+    claude.read_usage(token_agent)
+check(http.call_args.args[0].get_header("Authorization") == f"Bearer {KIMI_TEST_KEY}",
+      "Kimi authentication falls back to ANTHROPIC_AUTH_TOKEN")
+
+exhausted_sample = json.loads(json.dumps(kimi_sample))
+exhausted_sample["usages"]["limit_month_total"]["used_ratio"] = 1.0
+exhausted_usage = kimi_usage.usage_from_response(exhausted_sample)
+check("month quota exhausted" in exhausted_usage["buckets"][0].get("limit_reached", "")
+      and limits.evaluate(exhausted_usage)["state"] == "pause",
+      "An exhausted Kimi monthly quota sets limit_reached and pauses", exhausted_usage)
+
+worse_month_sample = json.loads(json.dumps(kimi_sample))
+worse_month_sample["usages"]["limit_month_total"]["used_ratio"] = 0.1
+worse_month_sample["usages"]["limit_month_code"] = {
+    "used_ratio": 1.0,
+    "reset_time": _dt.fromtimestamp(kimi_now + 10 * 86400, _tz.utc).isoformat().replace("+00:00", "Z"),
+}
+worse_month_usage = kimi_usage.usage_from_response(worse_month_sample)
+worse_month = worse_month_usage["buckets"][0]["windows"][1]
+check(worse_month["used_percent"] == 100.0
+      and worse_month["resets_at_unix"] == kimi_usage._reset_unix(
+          worse_month_sample["usages"]["limit_month_code"]["reset_time"])
+      and "month quota exhausted" in worse_month_usage["buckets"][0].get("limit_reached", ""),
+      "A worse limit_month_code supplies the monthly percentage, reset and exhaustion", worse_month_usage)
+
+with mock.patch.object(claude.procs, "run_capture") as guard_call, \
+        mock.patch.object(claude, "last_rate_limits", return_value=(None, None, None)):
+    try:
+        claude.read_usage(other_agent)
+        other_error = ""
+    except limits.LimitsUnavailable as e:
+        other_error = str(e)
+check("no recent job" in other_error and not guard_call.called,
+      "Another provider skips UsageGuard and keeps the last-job fallback", other_error)
+
+guard_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+    "ok": True, "source": "server", "live_pct": 12.0, "seven_day_pct": 30.0,
+    "reset_at": "2099-01-01 05:00:00", "weekly_reset_at": "2099-01-03 05:00:00"}), stderr="")
+with mock.patch.object(claude, "usage_guard_script", return_value=FAKE_SCRIPT), \
+        mock.patch.object(claude.procs, "run_capture", return_value=guard_result) as guard_call, \
+        mock.patch.object(claude, "last_rate_limits", return_value=(None, None, None)):
+    a_usage, a_source = claude.read_usage(anthropic_agent)
+check(guard_call.called and a_source == "measured" and a_usage["buckets"][0]["windows"][0]["used_percent"] == 12.0,
+      "An Anthropic base URL retains the UsageGuard path", a_source)
+check(kimi_usage.provider_for_base_url(None) == "anthropic"
+      and kimi_usage.provider_for_base_url("https://api.kimi.com/coding/") == "kimi",
+      "Default Anthropic and api.kimi.com provider detection")
+
+
+def kimi_error(label: str, expected: str, response=None, side_effect=None, key=KIMI_TEST_KEY) -> str:
+    with mock.patch.object(kimi_usage.urllib.request, "urlopen", return_value=response, side_effect=side_effect):
+        try:
+            kimi_usage.read(key)
+            check(False, label)
+            return ""
+        except limits.LimitsUnavailable as e:
+            check(expected in str(e), label, e)
+            return str(e)
+
+
+kimi_errors = [
+    kimi_error("Kimi missing key -> LimitsUnavailable", "key is missing", key=None),
+    kimi_error("Kimi HTTP status -> LimitsUnavailable", "HTTP 403",
+               side_effect=kimi_usage.urllib.error.HTTPError(
+                   kimi_usage.USAGE_URL, 403, "Forbidden " + KIMI_TEST_KEY, None, None)),
+    kimi_error("Kimi network error -> LimitsUnavailable", "network error",
+               side_effect=kimi_usage.urllib.error.URLError("offline " + KIMI_TEST_KEY)),
+    kimi_error("Kimi bad JSON -> LimitsUnavailable", "invalid JSON",
+               response=_UsageResponse('{"broken": "' + KIMI_TEST_KEY + '"')),
+]
+check(all(KIMI_TEST_KEY not in message for message in kimi_errors),
+      "Kimi error messages never contain the API key", kimi_errors)
 
 # --- Claude limits: use real event files, not mocked adapter verdicts ------------------
 limited = found["claude:limited"]
